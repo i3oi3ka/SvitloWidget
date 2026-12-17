@@ -1,0 +1,22 @@
+﻿# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+/runbin/
+/verifybin/
+
+# IDE files
+.vs/
+*.user
+*.suo
+
+# Packaging output
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.appxupload
+
+# Logs and temporary files
+*.log
+*.tmp
