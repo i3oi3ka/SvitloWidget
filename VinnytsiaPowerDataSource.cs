@@ -158,7 +158,9 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
             {
                 "yes" => HourState.On,
                 "no" => HourState.Off,
-                "maybe" or "first" or "second" => HourState.Possible,
+                "first" => HourState.SecondHalfOff, // :00–:30 є, :30–:00 без світла
+                "second" => HourState.FirstHalfOff, // :00–:30 без світла, :30–:00 є
+                "maybe" => HourState.Possible,
                 _ => HourState.Unknown
             };
 
@@ -187,7 +189,8 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
             return (AlertMode.None, null, null);
         }
 
-        string todayUkrainianDate = $"{todayDate.Day} {UkrainianGenitiveMonths[todayDate.Month]}, {todayDate.Year}";
+        string todayUkComma = $"{todayDate.Day} {UkrainianGenitiveMonths[todayDate.Month]}, {todayDate.Year}";
+        string todayUkNoComma = $"{todayDate.Day} {UkrainianGenitiveMonths[todayDate.Month]} {todayDate.Year}";
         string todayDotFull = todayDate.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
         string todayDotShort = todayDate.ToString("dd.MM.yy", CultureInfo.InvariantCulture);
 
@@ -196,46 +199,123 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
         // Items on voe.com.ua/news are ordered newest-first.
         foreach (Match match in matches)
         {
-            string dateText = WebUtility.HtmlDecode(match.Groups[1].Value).Trim();
-            string title = WebUtility.HtmlDecode(match.Groups[2].Value).Trim();
-            string rawSnippet = HtmlTagRegex().Replace(match.Groups[3].Value, " ");
-            string snippet = MultiWhitespaceRegex().Replace(WebUtility.HtmlDecode(rawSnippet), " ").Trim();
+            string dateText = MultiWhitespaceRegex()
+                .Replace(WebUtility.HtmlDecode(match.Groups[1].Value), " ")
+                .Trim();
 
-            bool isToday = string.Equals(dateText, todayUkrainianDate, StringComparison.OrdinalIgnoreCase) ||
-                           snippet.Contains(todayDotFull, StringComparison.Ordinal) ||
-                           snippet.Contains(todayDotShort, StringComparison.Ordinal);
+            // Check strictly the publication date header so older posts mentioning today's date don't trigger.
+            bool isToday =
+                string.Equals(dateText, todayUkComma, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(dateText, todayUkNoComma, StringComparison.OrdinalIgnoreCase) ||
+                dateText.StartsWith(todayDotFull, StringComparison.Ordinal) ||
+                dateText.StartsWith(todayDotShort, StringComparison.Ordinal);
 
             if (!isToday)
             {
                 continue;
             }
 
-            string combined = $"{title} {snippet}";
-            bool mentionsSgav = SgavRegex().IsMatch(combined);
-            bool mentionsGav = GavRegex().IsMatch(combined);
+            string title = MultiWhitespaceRegex()
+                .Replace(WebUtility.HtmlDecode(match.Groups[2].Value), " ")
+                .Trim();
+            string rawSnippet = HtmlTagRegex().Replace(match.Groups[3].Value, " ");
+            string snippet = MultiWhitespaceRegex()
+                .Replace(WebUtility.HtmlDecode(rawSnippet), " ")
+                .Trim();
 
-            if (!mentionsSgav && !mentionsGav)
+            string combined = $"{title}. {snippet}";
+            if (!SgavRegex().IsMatch(combined) && !GavRegex().IsMatch(combined))
             {
                 continue;
             }
 
-            if (CancelRegex().IsMatch(combined))
+            bool sgavActive = false;
+            bool gavActive = false;
+            bool sgavCancelled = false;
+            bool gavCancelled = false;
+            bool returnedToGpv = false;
+
+            foreach (string rawClause in ClauseSplitRegex().Split(combined))
             {
-                // A newer notice today cancelled GAV/SGAV.
-                return (AlertMode.None, null, null);
+                string clause = rawClause.Trim();
+                if (clause.Length == 0)
+                {
+                    continue;
+                }
+
+                bool cReturnToGpv = ReturnToGpvRegex().IsMatch(clause);
+                if (cReturnToGpv)
+                {
+                    returnedToGpv = true;
+                }
+
+                bool cSgav = SgavRegex().IsMatch(clause);
+                bool cGav = GavRegex().IsMatch(clause);
+                if (!cSgav && !cGav)
+                {
+                    continue;
+                }
+
+                bool cCancel = CancelWordRegex().IsMatch(clause);
+                bool cActivate = ActivateWordRegex().IsMatch(clause);
+                bool cGpv = GpvRegex().IsMatch(clause);
+
+                if (cSgav)
+                {
+                    bool cancelledHere = SgavCancelRegex().IsMatch(clause) ||
+                                         (cCancel && !cActivate && (!cGpv || cReturnToGpv));
+                    if (cancelledHere)
+                    {
+                        sgavCancelled = true;
+                    }
+                    else
+                    {
+                        sgavActive = true;
+                    }
+                }
+
+                if (cGav)
+                {
+                    bool cancelledHere = GavCancelRegex().IsMatch(clause) ||
+                                         (cCancel && !cActivate && (!cGpv || cReturnToGpv));
+                    if (cancelledHere)
+                    {
+                        gavCancelled = true;
+                    }
+                    else
+                    {
+                        gavActive = true;
+                    }
+                }
             }
 
-            string shortDetails = snippet.Length > 140
-                ? string.Concat(snippet.AsSpan(0, 137), "...")
-                : snippet;
+            bool effectiveSgav = sgavActive && !sgavCancelled;
+            bool effectiveGav = gavActive && !gavCancelled;
 
-            return mentionsSgav
-                ? (AlertMode.SpecialSgav, $"{title} (СГАВ)", shortDetails)
-                : (AlertMode.EmergencyGav, $"{title} (ГАВ)", shortDetails);
+            if (effectiveSgav)
+            {
+                return (AlertMode.SpecialSgav, $"{title} (СГАВ)", TrimDetails(snippet));
+            }
+
+            if (effectiveGav)
+            {
+                return (AlertMode.EmergencyGav, $"{title} (ГАВ)", TrimDetails(snippet));
+            }
+
+            if (sgavCancelled || gavCancelled || returnedToGpv)
+            {
+                // A newer notice today cancelled GAV/SGAV (don't fall through to older notices).
+                return (AlertMode.None, null, null);
+            }
         }
 
         return (AlertMode.None, null, null);
     }
+
+    private static string TrimDetails(string snippet) =>
+        snippet.Length > 140
+            ? string.Concat(snippet.AsSpan(0, 137), "...")
+            : snippet;
 
     private static async Task<string?> TryFetchNewsHtmlAsync(CancellationToken cancellationToken)
     {
@@ -292,7 +372,7 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
     }
 
     [GeneratedRegex(
-        "<div class=\"date-format\">([^<]+)</div>\\s*<div class=\"content-teaser__title\"><a href=\"[^\"]+\"[^>]*>([^<]+)</a></div></div><div class=\"content-teaser__bottom\">(.*?)</div></div></div>",
+        "<div class=\"date-format\">([^<]+)</div>\\s*<div class=\"content-teaser__title\"><a href=\"[^\"]+\"[^>]*>([^<]+)</a></div>\\s*</div>\\s*<div class=\"content-teaser__bottom\">(.*?)</div>\\s*</div>\\s*</div>",
         RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex NewsItemRegex();
 
@@ -301,6 +381,9 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
 
     [GeneratedRegex("\\s+")]
     private static partial Regex MultiWhitespaceRegex();
+
+    [GeneratedRegex("(?:\\.(?!\\d)|[,;!?\\r\\n])+")]
+    private static partial Regex ClauseSplitRegex();
 
     [GeneratedRegex(
         "(?:\\bСГАВ\\b|спеціальн\\w*\\s+графік\\w*\\s+аварійних)",
@@ -313,7 +396,32 @@ public sealed partial class VinnytsiaPowerDataSource : IPowerDataSource
     private static partial Regex GavRegex();
 
     [GeneratedRegex(
-        "(?:скасовано|відмінено|припинено|відновлено\\s+дію\\s+ГПВ|повернуто\\s+до\\s+ГПВ)",
+        "(?:\\bГПВ\\b|погодинн\\w*\\s+відключень)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex CancelRegex();
+    private static partial Regex GpvRegex();
+
+    [GeneratedRegex(
+        "(?:скасован\\w*|відмінен\\w*|припинен\\w*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CancelWordRegex();
+
+    [GeneratedRegex(
+        "(?:введен\\w*|застосован\\w*|запроваджен\\w*|діє|діють|продовжу\\w*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ActivateWordRegex();
+
+    [GeneratedRegex(
+        "(?:відновлено\\s+дію\\s+ГПВ|повер\\w*\\s+до\\s+ГПВ|перех\\w*\\s+на\\s+ГПВ)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReturnToGpvRegex();
+
+    [GeneratedRegex(
+        "(?:(?:скасован\\w*|відмінен\\w*|припинен\\w*)(?:\\s+(?:дію|застосування))?\\s+(?:\\bСГАВ\\b|спеціальн\\w*\\s+графік\\w*\\s+аварійних)|(?:\\bСГАВ\\b|спеціальн\\w*\\s+графік\\w*\\s+аварійних)(?:\\s+(?:дію|в|у|на|області|місті|вінниччині|вінницькій)){0,4}\\s+(?:скасован\\w*|відмінен\\w*|припинен\\w*))",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SgavCancelRegex();
+
+    [GeneratedRegex(
+        "(?:(?:скасован\\w*|відмінен\\w*|припинен\\w*)(?:\\s+(?:дію|застосування))?\\s+(?:\\bГАВ\\b|графік\\w*\\s+аварійних\\s+відключень|екстрених\\s+відключень)|(?:\\bГАВ\\b|графік\\w*\\s+аварійних\\s+відключень|екстрених\\s+відключень)(?:\\s+(?:дію|в|у|на|області|місті|вінниччині|вінницькій)){0,4}\\s+(?:скасован\\w*|відмінен\\w*|припинен\\w*))",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GavCancelRegex();
 }

@@ -5,7 +5,9 @@ public enum HourState
     Unknown = 0,
     On = 1,
     Off = 2,
-    Possible = 3
+    Possible = 3,
+    FirstHalfOff = 4,  // :00–:30 без світла, :30–:00 є
+    SecondHalfOff = 5
 }
 
 public enum AlertMode

@@ -65,7 +65,7 @@ public static class AdaptiveCardBuilder
         if (snapshot.Today.IsPublished)
         {
             int activeBlock = Math.Clamp(now.Hour / 6, 0, 3);
-            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour, singleBlockIndex: activeBlock));
+            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour, highlightMinute: now.Minute, singleBlockIndex: activeBlock));
         }
         else
         {
@@ -90,7 +90,7 @@ public static class AdaptiveCardBuilder
         if (snapshot.Today.IsPublished)
         {
             body.Add(BuildStatusBannerImage(snapshot, now, showCountdown: true, includeTotalsFallback: false, inlineAlertOnRight: false));
-            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour));
+            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour, highlightMinute: now.Minute));
         }
         else
         {
@@ -116,7 +116,7 @@ public static class AdaptiveCardBuilder
         if (snapshot.Today.IsPublished)
         {
             body.Add(BuildStatusBannerImage(snapshot, now, showCountdown: true, includeTotalsFallback: true, inlineAlertOnRight: false));
-            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour));
+            body.Add(BuildDayBlocksImage(snapshot.Today, highlightHour: now.Hour, highlightMinute: now.Minute));
         }
         else
         {
@@ -129,19 +129,19 @@ public static class AdaptiveCardBuilder
         if (tomorrowPublished && snapshot.Tomorrow is not null)
         {
             body.Add(BuildDaySectionHeader($"Завтра • {tomorrowDate:dd.MM}", BuildDailyCountersText(snapshot.Tomorrow)));
-            body.Add(BuildDayBlocksImage(snapshot.Tomorrow, highlightHour: -1));
+            body.Add(BuildDayBlocksImage(snapshot.Tomorrow, highlightHour: -1, highlightMinute: 0));
         }
         else
         {
             body.Add(BuildDaySectionHeader($"Завтра • {tomorrowDate:dd.MM}", "очікується"));
             if (snapshot.Today.IsPublished)
             {
-                body.Add(BuildRemainingIntervalsImage(snapshot.Today, now.Hour));
+                body.Add(BuildRemainingIntervalsImage(snapshot.Today, now.Hour, now.Minute));
             }
-            body.Add(BuildLegendImage(HasPossibleHours(snapshot)));
+            body.Add(BuildLegendImage(HasPossibleHours(snapshot), HasHalfHours(snapshot)));
         }
 
-        body.Add(BuildFooter(snapshot));
+        body.Add(BuildFooter(snapshot, showTomorrow: false));
         return CreateCardRoot(body).ToJsonString(JsonOptions);
     }
 
@@ -235,7 +235,7 @@ public static class AdaptiveCardBuilder
         bool includeTotalsFallback,
         bool inlineAlertOnRight)
     {
-        HourState current = snapshot.GetCurrentHourState(now);
+        HourState current = GetCurrentHalfHourState(snapshot, now);
         string title = current switch
         {
             HourState.On => "Зараз світло є",
@@ -244,7 +244,8 @@ public static class AdaptiveCardBuilder
             _ => "Статус невідомий"
         };
 
-        string subtitle = snapshot.GetNextChangeSummary(now);
+        var nextChange = FindNextStateChange(snapshot, now, current);
+        string subtitle = BuildSubtitle(snapshot, nextChange, now);
         string dateText = snapshot.Today.Date.ToString("dd.MM", CultureInfo.InvariantCulture);
 
         string rightShort = string.Empty;
@@ -252,7 +253,7 @@ public static class AdaptiveCardBuilder
 
         if (showCountdown)
         {
-            var countdown = BuildStatusCountdownLabels(snapshot, now, current);
+            var countdown = BuildStatusCountdownLabels(current, nextChange, now);
             if (countdown.HasValue)
             {
                 rightShort = countdown.Value.Short;
@@ -270,20 +271,117 @@ public static class AdaptiveCardBuilder
 
         AlertMode badgeAlert = inlineAlertOnRight ? snapshot.AlertMode : AlertMode.None;
 
-        string key = $"B5|{(int)current}|{title}|{subtitle}|{dateText}|{rightShort}|{rightFull}|{(int)badgeAlert}";
+        string key = $"B6|{(int)current}|{title}|{subtitle}|{dateText}|{rightShort}|{rightFull}|{(int)badgeAlert}";
         string dataUri = GetOrCreatePng(key, () => RenderStatusBannerPng(current, title, subtitle, dateText, rightShort, rightFull, badgeAlert));
         return CreateImageElement(dataUri, spacing: "small");
     }
 
-    private static (string Short, string Full)? BuildStatusCountdownLabels(
+    private static HourState[] ExpandToHalfHours(DaySchedule schedule)
+    {
+        HourState[] slots = new HourState[48];
+        int maxHours = Math.Min(24, schedule.Hours.Length);
+
+        for (int h = 0; h < maxHours; h++)
+        {
+            (HourState first, HourState second) = schedule.Hours[h] switch
+            {
+                HourState.On => (HourState.On, HourState.On),
+                HourState.Off => (HourState.Off, HourState.Off),
+                HourState.FirstHalfOff => (HourState.Off, HourState.On),
+                HourState.SecondHalfOff => (HourState.On, HourState.Off),
+                HourState.Possible => (HourState.Possible, HourState.Possible),
+                _ => (HourState.Unknown, HourState.Unknown)
+            };
+
+            slots[h * 2] = first;
+            slots[h * 2 + 1] = second;
+        }
+
+        return slots;
+    }
+
+    private static HourState GetCurrentHalfHourState(PowerScheduleSnapshot snapshot, DateTimeOffset now)
+    {
+        if (!snapshot.Today.IsPublished || DateOnly.FromDateTime(now.DateTime) != snapshot.Today.Date)
+            return snapshot.GetCurrentHourState(now);
+
+        HourState[] slots = ExpandToHalfHours(snapshot.Today);
+        int currentSlot = Math.Clamp(now.Hour * 2 + (now.Minute >= 30 ? 1 : 0), 0, 47);
+        return slots[currentSlot];
+    }
+
+    private static (DateTime TransitionTime, HourState NextState)? FindNextStateChange(
         PowerScheduleSnapshot snapshot,
         DateTimeOffset now,
         HourState current)
     {
-        if (!snapshot.Today.IsPublished || current is not (HourState.On or HourState.Off or HourState.Possible))
+        if (!snapshot.Today.IsPublished ||
+            current is not (HourState.On or HourState.Off or HourState.Possible) ||
+            DateOnly.FromDateTime(now.DateTime) != snapshot.Today.Date)
+        {
             return null;
+        }
 
-        var nextChange = FindNextStateChange(snapshot, now, current);
+        HourState[] todaySlots = ExpandToHalfHours(snapshot.Today);
+        int currentSlot = Math.Clamp(now.Hour * 2 + (now.Minute >= 30 ? 1 : 0), 0, 47);
+
+        for (int s = currentSlot + 1; s < 48; s++)
+        {
+            HourState state = todaySlots[s];
+            if (state != current && state != HourState.Unknown)
+            {
+                return (SlotToDateTime(snapshot.Today.Date, s), state);
+            }
+        }
+
+        if (snapshot.Tomorrow is { IsPublished: true } tomorrow &&
+            tomorrow.Date == snapshot.Today.Date.AddDays(1))
+        {
+            HourState[] tomorrowSlots = ExpandToHalfHours(tomorrow);
+            for (int s = 0; s < 48; s++)
+            {
+                HourState state = tomorrowSlots[s];
+                if (state != current && state != HourState.Unknown)
+                {
+                    return (SlotToDateTime(tomorrow.Date, s), state);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static DateTime SlotToDateTime(DateOnly date, int slot) =>
+        date.ToDateTime(new TimeOnly(slot / 2, (slot % 2) * 30));
+
+    private static string BuildSubtitle(
+        PowerScheduleSnapshot snapshot,
+        (DateTime TransitionTime, HourState NextState)? nextChange,
+        DateTimeOffset now)
+    {
+        if (!nextChange.HasValue)
+            return snapshot.GetNextChangeSummary(now);
+
+        var (transitionTime, nextState) = nextChange.Value;
+        bool isTomorrow = DateOnly.FromDateTime(transitionTime) > snapshot.Today.Date;
+        string timeText = transitionTime.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+        string label = nextState switch
+        {
+            HourState.On => "Світло",
+            HourState.Off => "Відключення",
+            HourState.Possible => "Можл. відкл.",
+            _ => "Зміна"
+        };
+
+        return isTomorrow ? $"{label} завтра о {timeText}" : $"{label} о {timeText}";
+    }
+
+    private static (string Short, string Full)? BuildStatusCountdownLabels(
+        HourState current,
+        (DateTime TransitionTime, HourState NextState)? nextChange,
+        DateTimeOffset now)
+    {
         if (!nextChange.HasValue)
             return null;
 
@@ -304,41 +402,6 @@ public static class AdaptiveCardBuilder
         };
     }
 
-    private static (DateTime TransitionTime, HourState NextState)? FindNextStateChange(
-        PowerScheduleSnapshot snapshot,
-        DateTimeOffset now,
-        HourState current)
-    {
-        if (DateOnly.FromDateTime(now.DateTime) != snapshot.Today.Date)
-            return null;
-
-        int todayMax = Math.Min(24, snapshot.Today.Hours.Length);
-        for (int h = Math.Clamp(now.Hour + 1, 0, todayMax); h < todayMax; h++)
-        {
-            HourState state = snapshot.Today.Hours[h];
-            if (state != current && state != HourState.Unknown)
-            {
-                return (snapshot.Today.Date.ToDateTime(new TimeOnly(h, 0)), state);
-            }
-        }
-
-        if (snapshot.Tomorrow is { IsPublished: true } tomorrow &&
-            tomorrow.Date == snapshot.Today.Date.AddDays(1))
-        {
-            int tomorrowMax = Math.Min(24, tomorrow.Hours.Length);
-            for (int h = 0; h < tomorrowMax; h++)
-            {
-                HourState state = tomorrow.Hours[h];
-                if (state != current && state != HourState.Unknown)
-                {
-                    return (tomorrow.Date.ToDateTime(new TimeOnly(h, 0)), state);
-                }
-            }
-        }
-
-        return null;
-    }
-
     private static string FormatDuration(int totalMinutes)
     {
         int hours = totalMinutes / 60;
@@ -356,30 +419,33 @@ public static class AdaptiveCardBuilder
     private static JsonObject BuildDayBlocksImage(
         DaySchedule schedule,
         int highlightHour,
+        int highlightMinute,
         int? singleBlockIndex = null)
     {
         int startBlock = singleBlockIndex ?? 0;
         int rowCount = singleBlockIndex.HasValue ? 1 : 4;
+        bool isSecondHalf = highlightHour >= 0 && highlightMinute >= 30;
         string hoursKey = string.Concat(schedule.Hours.Select(h => ((int)h).ToString(CultureInfo.InvariantCulture)));
-        string key = $"G4|{startBlock}|{rowCount}|{highlightHour}|{hoursKey}";
+        string key = $"G5|{startBlock}|{rowCount}|{highlightHour}|{(isSecondHalf ? 1 : 0)}|{hoursKey}";
 
-        string dataUri = GetOrCreatePng(key, () => RenderDayBlocksPng(schedule, highlightHour, startBlock, rowCount));
+        string dataUri = GetOrCreatePng(key, () => RenderDayBlocksPng(schedule, highlightHour, isSecondHalf, startBlock, rowCount));
         return CreateImageElement(dataUri, spacing: "small");
     }
 
-    private static JsonObject BuildRemainingIntervalsImage(DaySchedule schedule, int startHour)
+    private static JsonObject BuildRemainingIntervalsImage(DaySchedule schedule, int startHour, int startMinute)
     {
+        int startSlot = Math.Clamp(startHour * 2 + (startMinute >= 30 ? 1 : 0), 0, 47);
         string hoursKey = string.Concat(schedule.Hours.Select(h => ((int)h).ToString(CultureInfo.InvariantCulture)));
-        string key = $"R1|{startHour}|{hoursKey}";
+        string key = $"R2|{startSlot}|{hoursKey}";
 
-        string dataUri = GetOrCreatePng(key, () => RenderRemainingIntervalsPng(schedule, startHour));
+        string dataUri = GetOrCreatePng(key, () => RenderRemainingIntervalsPng(schedule, startSlot));
         return CreateImageElement(dataUri, spacing: "small");
     }
 
-    private static JsonObject BuildLegendImage(bool includePossible)
+    private static JsonObject BuildLegendImage(bool includePossible, bool includeHalfHour)
     {
-        string key = $"L1|{(includePossible ? 1 : 0)}";
-        string dataUri = GetOrCreatePng(key, () => RenderLegendPng(includePossible));
+        string key = $"L2|{(includePossible ? 1 : 0)}|{(includeHalfHour ? 1 : 0)}";
+        string dataUri = GetOrCreatePng(key, () => RenderLegendPng(includePossible, includeHalfHour));
         return CreateImageElement(dataUri, spacing: "small");
     }
 
@@ -492,7 +558,7 @@ public static class AdaptiveCardBuilder
                 }
 
                 DrawAlignedText(canvas, dateText, datePaint, ScaledRect(186f, 8f, 102f, 23f), useCapHeight: true);
-                DrawAlignedText(canvas, rightBottomText, totalsPaint, ScaledRect(130f, 30.5f, 158f, 19f), useCapHeight: false);
+                DrawAlignedText(canvas, rightBottomText, totalsPaint, ScaledRect(110f, 30.5f, 178f, 19f), useCapHeight: false);
                 rightTopReserve = dateW + 8f;
                 rightBottomReserve = rightBottomW + 10f;
             }
@@ -519,6 +585,7 @@ public static class AdaptiveCardBuilder
     private static string RenderDayBlocksPng(
         DaySchedule schedule,
         int highlightHour,
+        bool isSecondHalf,
         int startBlock,
         int rowCount)
     {
@@ -569,13 +636,76 @@ public static class AdaptiveCardBuilder
 
                 float px = pillStart + offset * pillStep;
                 float py = ry + 5f;
-
-                var (pillFill, pillBorder) = GetPillColors(state, isCurrent);
-
                 var pillRect = SKRect.Create(px, py, pillWidth, pillHeight);
-                using (var pFill = CreateFillPaint(pillFill))
-                using (var pStroke = CreateStrokePaint(pillBorder, isCurrent ? 1.25f : 0.75f))
+
+                if (state is HourState.FirstHalfOff or HourState.SecondHalfOff)
                 {
+                    // FirstHalfOff ("second" у JSON) = :00–:30 без світла (ліворуч червона, праворуч зелена)
+                    // SecondHalfOff ("first" у JSON) = :00–:30 є світло (ліворуч зелена, праворуч червона)
+                    HourState leftState = state == HourState.FirstHalfOff ? HourState.Off : HourState.On;
+                    HourState rightState = state == HourState.FirstHalfOff ? HourState.On : HourState.Off;
+
+                    bool activeLeft = isCurrent && !isSecondHalf;
+                    bool activeRight = isCurrent && isSecondHalf;
+
+                    var (leftFill, leftBorder) = GetPillColors(leftState, activeLeft);
+                    var (rightFill, rightBorder) = GetPillColors(rightState, activeRight);
+                    float midX = px + pillWidth / 2f;
+
+                    using (var rr = new SKRoundRect(pillRect, 5f, 5f))
+                    {
+                        canvas.Save();
+                        canvas.ClipRoundRect(rr, SKClipOperation.Intersect, antialias: true);
+
+                        using (var lFill = CreateFillPaint(leftFill))
+                        {
+                            canvas.DrawRect(SKRect.Create(px, py, pillWidth / 2f + 0.35f, pillHeight), lFill);
+                        }
+
+                        using (var rFill = CreateFillPaint(rightFill))
+                        {
+                            canvas.DrawRect(SKRect.Create(midX, py, pillWidth / 2f + 0.5f, pillHeight), rFill);
+                        }
+
+                        using (var divPen = CreateStrokePaint(
+                            isCurrent ? new SKColor(0xFF, 0xFF, 0xFF, 0x55) : new SKColor(0x18, 0x18, 0x1B, 0x70),
+                            0.75f))
+                        {
+                            canvas.DrawLine(midX, py, midX, py + pillHeight, divPen);
+                        }
+
+                        canvas.Restore();
+                    }
+
+                    if (isCurrent)
+                    {
+                        using var pStroke = CreateStrokePaint(SKColors.White, 1.25f);
+                        canvas.DrawRoundRect(pillRect, 5f, 5f, pStroke);
+                    }
+                    else
+                    {
+                        canvas.Save();
+                        canvas.ClipRect(SKRect.Create(px - 1f, py - 1f, pillWidth / 2f + 1f, pillHeight + 2f), SKClipOperation.Intersect, antialias: false);
+                        using (var lStroke = CreateStrokePaint(leftBorder, 0.75f))
+                        {
+                            canvas.DrawRoundRect(pillRect, 5f, 5f, lStroke);
+                        }
+                        canvas.Restore();
+
+                        canvas.Save();
+                        canvas.ClipRect(SKRect.Create(midX, py - 1f, pillWidth / 2f + 1.5f, pillHeight + 2f), SKClipOperation.Intersect, antialias: false);
+                        using (var rStroke = CreateStrokePaint(rightBorder, 0.75f))
+                        {
+                            canvas.DrawRoundRect(pillRect, 5f, 5f, rStroke);
+                        }
+                        canvas.Restore();
+                    }
+                }
+                else
+                {
+                    var (pillFill, pillBorder) = GetPillColors(state, isCurrent);
+                    using var pFill = CreateFillPaint(pillFill);
+                    using var pStroke = CreateStrokePaint(pillBorder, isCurrent ? 1.25f : 0.75f);
                     canvas.DrawRoundRect(pillRect, 5f, 5f, pFill);
                     canvas.DrawRoundRect(pillRect, 5f, 5f, pStroke);
                 }
@@ -640,7 +770,7 @@ public static class AdaptiveCardBuilder
         return EncodePngDataUri(surface);
     }
 
-    private static string RenderRemainingIntervalsPng(DaySchedule schedule, int startHour)
+    private static string RenderRemainingIntervalsPng(DaySchedule schedule, int startSlot)
     {
         const float startX = 12f;
         const float usableW = LogicalWidth - 24f; // 276px inside x=1..299
@@ -648,23 +778,25 @@ public static class AdaptiveCardBuilder
         const float rowGap = 5f;
         const float firstRowY = 25f;
 
+        HourState[] slots = ExpandToHalfHours(schedule);
         var segments = new List<(string Label, HourState State)>();
-        int maxHours = Math.Min(24, schedule.Hours.Length);
-        if (maxHours > 0)
-        {
-            int h = Math.Clamp(startHour, 0, maxHours - 1);
-            while (h < maxHours)
-            {
-                HourState state = schedule.Hours[h];
-                int end = h + 1;
-                while (end < maxHours && schedule.Hours[end] == state)
-                {
-                    end++;
-                }
 
-                segments.Add(($"{h:00}–{end:00}", state));
-                h = end;
+        int s = Math.Clamp(startSlot, 0, 47);
+        while (s < 48)
+        {
+            HourState state = slots[s];
+            int end = s + 1;
+            while (end < 48 && slots[end] == state)
+            {
+                end++;
             }
+
+            string label = (s % 2 == 0 && end % 2 == 0)
+                ? $"{s / 2:00}–{end / 2:00}"
+                : $"{FormatSlotTime(s)}–{FormatSlotTime(end)}";
+
+            segments.Add((label, state));
+            s = end;
         }
 
         using var labelPaint = CreateTextPaint(TypefaceRegular, 11.2f * Scale, new SKColor(0xB4, 0xB4, 0xBC), SKTextAlign.Left);
@@ -676,7 +808,7 @@ public static class AdaptiveCardBuilder
         foreach (var seg in segments)
         {
             float textW = pillPaint.MeasureText(seg.Label) / Scale;
-            float w = MathF.Max(46f, textW + 16f);
+            float w = MathF.Max(46f, textW + 14f);
             pillWidths.Add(w);
             totalW += w;
         }
@@ -772,21 +904,31 @@ public static class AdaptiveCardBuilder
         return EncodePngDataUri(surface);
     }
 
-    private static string RenderLegendPng(bool includePossible)
+    private static string FormatSlotTime(int slot) =>
+        $"{slot / 2:00}:{(slot % 2) * 30:00}";
+
+    private static string RenderLegendPng(bool includePossible, bool includeHalfHour)
     {
         const int logicalHeight = 20;
-        var items = new List<(string Label, HourState? State, bool IsActive)>
+        bool compactLabels = includePossible || includeHalfHour;
+
+        var items = new List<(string Label, HourState? State, bool IsActive, bool IsHalf)>
         {
-            ("Є світло", HourState.On, false),
-            (includePossible ? "ГПВ" : "Відключення", HourState.Off, false)
+            ("Є світло", HourState.On, false, false),
+            (compactLabels ? "ГПВ" : "Відключення", HourState.Off, false, false)
         };
+
+        if (includeHalfHour)
+        {
+            items.Add(("30 хв", null, false, true));
+        }
 
         if (includePossible)
         {
-            items.Add(("Можл.", HourState.Possible, false));
+            items.Add(("Можл.", HourState.Possible, false, false));
         }
 
-        items.Add(("Зараз", null, true));
+        items.Add(("Зараз", null, true, false));
 
         using var textPaint = CreateTextPaint(TypefaceRegular, 11.2f * Scale, new SKColor(0xC4, 0xC4, 0xCC), SKTextAlign.Left);
 
@@ -796,17 +938,17 @@ public static class AdaptiveCardBuilder
 
         foreach (var item in items)
         {
-            float swatchW = item.IsActive ? 14f : 10f;
+            float swatchW = item.IsActive ? 14f : item.IsHalf ? 12f : 10f;
             float textW = textPaint.MeasureText(item.Label) / Scale;
             float itemW = swatchW + swatchGap + textW;
             widths.Add(itemW);
             sumW += itemW;
         }
 
-        float itemGap = includePossible ? 13f : 18f;
+        float itemGap = compactLabels ? 12f : 18f;
         if (items.Count > 1 && sumW + (items.Count - 1) * itemGap > LogicalWidth - 8f)
         {
-            itemGap = MathF.Max(8f, (LogicalWidth - 8f - sumW) / (items.Count - 1));
+            itemGap = MathF.Max(6f, (LogicalWidth - 8f - sumW) / (items.Count - 1));
         }
 
         float totalW = sumW + (items.Count - 1) * itemGap;
@@ -826,7 +968,7 @@ public static class AdaptiveCardBuilder
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
-            float swatchW = item.IsActive ? 14f : 10f;
+            float swatchW = item.IsActive ? 14f : item.IsHalf ? 12f : 10f;
 
             if (item.IsActive)
             {
@@ -843,6 +985,29 @@ public static class AdaptiveCardBuilder
                 tri.Close();
                 using var whiteFill = CreateFillPaint(SKColors.White);
                 canvas.DrawPath(tri, whiteFill);
+            }
+            else if (item.IsHalf)
+            {
+                var chipRect = SKRect.Create(cursorX, cy - 5f, swatchW, 10f);
+                float midX = cursorX + swatchW / 2f;
+
+                using (var rr = new SKRoundRect(chipRect, 3f, 3f))
+                {
+                    canvas.Save();
+                    canvas.ClipRoundRect(rr, SKClipOperation.Intersect, antialias: true);
+                    using (var lFill = CreateFillPaint(new SKColor(0x6A, 0x32, 0x3C)))
+                    {
+                        canvas.DrawRect(SKRect.Create(cursorX, cy - 5f, swatchW / 2f + 0.35f, 10f), lFill);
+                    }
+                    using (var rFill = CreateFillPaint(new SKColor(0x1E, 0x5C, 0x49)))
+                    {
+                        canvas.DrawRect(SKRect.Create(midX, cy - 5f, swatchW / 2f + 0.5f, 10f), rFill);
+                    }
+                    canvas.Restore();
+                }
+
+                using var cStroke = CreateStrokePaint(new SKColor(0x71, 0x71, 0x7A), 0.8f);
+                canvas.DrawRoundRect(chipRect, 3f, 3f, cStroke);
             }
             else
             {
@@ -898,38 +1063,38 @@ public static class AdaptiveCardBuilder
         switch (current)
         {
             case HourState.On:
-            {
-                using var path = new SKPath();
-                path.MoveTo(12f, 19.5f);
-                path.LineTo(15.2f, 22.7f);
-                path.LineTo(21.2f, 15.7f);
-                using var pen = CreateStrokePaint(SKColors.White, 2f);
-                canvas.DrawPath(path, pen);
-                break;
-            }
+                {
+                    using var path = new SKPath();
+                    path.MoveTo(12f, 19.5f);
+                    path.LineTo(15.2f, 22.7f);
+                    path.LineTo(21.2f, 15.7f);
+                    using var pen = CreateStrokePaint(SKColors.White, 2f);
+                    canvas.DrawPath(path, pen);
+                    break;
+                }
             case HourState.Off:
-            {
-                using var pen = CreateStrokePaint(SKColors.White, 2f);
-                canvas.DrawLine(13f, 15.8f, 19.6f, 22.4f, pen);
-                canvas.DrawLine(19.6f, 15.8f, 13f, 22.4f, pen);
-                break;
-            }
+                {
+                    using var pen = CreateStrokePaint(SKColors.White, 2f);
+                    canvas.DrawLine(13f, 15.8f, 19.6f, 22.4f, pen);
+                    canvas.DrawLine(19.6f, 15.8f, 13f, 22.4f, pen);
+                    break;
+                }
             case HourState.Possible:
-            {
-                using var path = new SKPath();
-                path.MoveTo(11.5f, 19.2f);
-                path.CubicTo(13.2f, 15.2f, 14.8f, 15.2f, 16.5f, 19.2f);
-                path.CubicTo(18.2f, 23.2f, 19.8f, 23.2f, 21.5f, 19.2f);
-                using var pen = CreateStrokePaint(SKColors.White, 1.8f);
-                canvas.DrawPath(path, pen);
-                break;
-            }
+                {
+                    using var path = new SKPath();
+                    path.MoveTo(11.5f, 19.2f);
+                    path.CubicTo(13.2f, 15.2f, 14.8f, 15.2f, 16.5f, 19.2f);
+                    path.CubicTo(18.2f, 23.2f, 19.8f, 23.2f, 21.5f, 19.2f);
+                    using var pen = CreateStrokePaint(SKColors.White, 1.8f);
+                    canvas.DrawPath(path, pen);
+                    break;
+                }
             default:
-            {
-                using var dot = CreateFillPaint(new SKColor(0xD1, 0xD5, 0xDB));
-                canvas.DrawCircle(16.2f, 19.2f, 2.7f, dot);
-                break;
-            }
+                {
+                    using var dot = CreateFillPaint(new SKColor(0xD1, 0xD5, 0xDB));
+                    canvas.DrawCircle(16.2f, 19.2f, 2.7f, dot);
+                    break;
+                }
         }
     }
 
@@ -938,60 +1103,60 @@ public static class AdaptiveCardBuilder
         switch (block)
         {
             case 0: // Ніч — crescent moon
-            {
-                using var moon = CreateFillPaint(new SKColor(0xE2, 0xC1, 0x6E));
-                using var cut = CreateFillPaint(rowFill);
-                canvas.DrawCircle(16f, cy, 5.3f, moon);
-                canvas.DrawCircle(18.6f, cy - 1.5f, 4.7f, cut);
-                break;
-            }
-            case 1: // Ранок — sunrise over horizon
-            {
-                using var rayPen = CreateStrokePaint(new SKColor(0xFB, 0xBF, 0x24), 1.2f);
-                canvas.DrawLine(16f, cy - 5.2f, 16f, cy - 3.6f, rayPen);
-                canvas.DrawLine(11.2f, cy - 3.2f, 12.3f, cy - 2.1f, rayPen);
-                canvas.DrawLine(20.8f, cy - 3.2f, 19.7f, cy - 2.1f, rayPen);
-
-                using var sunPath = new SKPath();
-                sunPath.AddArc(SKRect.Create(11.5f, cy - 2.7f, 9f, 9f), 180f, 180f);
-                sunPath.Close();
-                using var sunBrush = CreateFillPaint(new SKColor(0xFB, 0x92, 0x3C));
-                canvas.DrawPath(sunPath, sunBrush);
-
-                using var horizonBrush = CreateFillPaint(new SKColor(0x60, 0xA5, 0xFA));
-                canvas.DrawRoundRect(SKRect.Create(10f, cy + 2.7f, 12f, 1.6f), 0.8f, 0.8f, horizonBrush);
-                break;
-            }
-            case 2: // День — sun
-            {
-                using var sunColor = CreateFillPaint(new SKColor(0xFB, 0xBF, 0x24));
-                canvas.DrawCircle(16f, cy, 3.2f, sunColor);
-
-                using var rayPen = CreateStrokePaint(new SKColor(0xFB, 0xBF, 0x24), 1.15f);
-                for (int i = 0; i < 8; i++)
                 {
-                    double angle = i * Math.PI / 4.0;
-                    float x1 = 16f + (float)(Math.Cos(angle) * 4.6);
-                    float y1 = cy + (float)(Math.Sin(angle) * 4.6);
-                    float x2 = 16f + (float)(Math.Cos(angle) * 6.0);
-                    float y2 = cy + (float)(Math.Sin(angle) * 6.0);
-                    canvas.DrawLine(x1, y1, x2, y2, rayPen);
+                    using var moon = CreateFillPaint(new SKColor(0xE2, 0xC1, 0x6E));
+                    using var cut = CreateFillPaint(rowFill);
+                    canvas.DrawCircle(16f, cy, 5.3f, moon);
+                    canvas.DrawCircle(18.6f, cy - 1.5f, 4.7f, cut);
+                    break;
                 }
-                break;
-            }
-            default: // Вечір — dusk cityscape
-            {
-                using var sky = CreateFillPaint(new SKColor(0x43, 0x38, 0xCA));
-                using var moonDot = CreateFillPaint(new SKColor(0xFD, 0xE6, 0x8A));
-                using var bldg1 = CreateFillPaint(new SKColor(0x1E, 0x1B, 0x4B));
-                using var bldg2 = CreateFillPaint(new SKColor(0x31, 0x2E, 0x81));
+            case 1: // Ранок — sunrise over horizon
+                {
+                    using var rayPen = CreateStrokePaint(new SKColor(0xFB, 0xBF, 0x24), 1.2f);
+                    canvas.DrawLine(16f, cy - 5.2f, 16f, cy - 3.6f, rayPen);
+                    canvas.DrawLine(11.2f, cy - 3.2f, 12.3f, cy - 2.1f, rayPen);
+                    canvas.DrawLine(20.8f, cy - 3.2f, 19.7f, cy - 2.1f, rayPen);
 
-                canvas.DrawRoundRect(SKRect.Create(10.5f, cy - 4.8f, 11f, 9.6f), 2.4f, 2.4f, sky);
-                canvas.DrawCircle(14.2f, cy - 1.8f, 1.4f, moonDot);
-                canvas.DrawRect(SKRect.Create(11.8f, cy + 1.2f, 3f, 3.6f), bldg1);
-                canvas.DrawRect(SKRect.Create(15.8f, cy + 0.1f, 4f, 4.7f), bldg2);
-                break;
-            }
+                    using var sunPath = new SKPath();
+                    sunPath.AddArc(SKRect.Create(11.5f, cy - 2.7f, 9f, 9f), 180f, 180f);
+                    sunPath.Close();
+                    using var sunBrush = CreateFillPaint(new SKColor(0xFB, 0x92, 0x3C));
+                    canvas.DrawPath(sunPath, sunBrush);
+
+                    using var horizonBrush = CreateFillPaint(new SKColor(0x60, 0xA5, 0xFA));
+                    canvas.DrawRoundRect(SKRect.Create(10f, cy + 2.7f, 12f, 1.6f), 0.8f, 0.8f, horizonBrush);
+                    break;
+                }
+            case 2: // День — sun
+                {
+                    using var sunColor = CreateFillPaint(new SKColor(0xFB, 0xBF, 0x24));
+                    canvas.DrawCircle(16f, cy, 3.2f, sunColor);
+
+                    using var rayPen = CreateStrokePaint(new SKColor(0xFB, 0xBF, 0x24), 1.15f);
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double angle = i * Math.PI / 4.0;
+                        float x1 = 16f + (float)(Math.Cos(angle) * 4.6);
+                        float y1 = cy + (float)(Math.Sin(angle) * 4.6);
+                        float x2 = 16f + (float)(Math.Cos(angle) * 6.0);
+                        float y2 = cy + (float)(Math.Sin(angle) * 6.0);
+                        canvas.DrawLine(x1, y1, x2, y2, rayPen);
+                    }
+                    break;
+                }
+            default: // Вечір — dusk cityscape
+                {
+                    using var sky = CreateFillPaint(new SKColor(0x43, 0x38, 0xCA));
+                    using var moonDot = CreateFillPaint(new SKColor(0xFD, 0xE6, 0x8A));
+                    using var bldg1 = CreateFillPaint(new SKColor(0x1E, 0x1B, 0x4B));
+                    using var bldg2 = CreateFillPaint(new SKColor(0x31, 0x2E, 0x81));
+
+                    canvas.DrawRoundRect(SKRect.Create(10.5f, cy - 4.8f, 11f, 9.6f), 2.4f, 2.4f, sky);
+                    canvas.DrawCircle(14.2f, cy - 1.8f, 1.4f, moonDot);
+                    canvas.DrawRect(SKRect.Create(11.8f, cy + 1.2f, 3f, 3.6f), bldg1);
+                    canvas.DrawRect(SKRect.Create(15.8f, cy + 0.1f, 4f, 4.7f), bldg2);
+                    break;
+                }
         }
     }
 
@@ -1150,54 +1315,70 @@ public static class AdaptiveCardBuilder
         return todayHas || tomorrowHas;
     }
 
-    private static JsonObject BuildFooter(PowerScheduleSnapshot snapshot)
+    private static bool HasHalfHours(PowerScheduleSnapshot snapshot)
+    {
+        bool todayHas = snapshot.Today.IsPublished &&
+            snapshot.Today.Hours.Any(h => h is HourState.FirstHalfOff or HourState.SecondHalfOff);
+        bool tomorrowHas = snapshot.Tomorrow is { IsPublished: true } &&
+            snapshot.Tomorrow.Hours.Any(h => h is HourState.FirstHalfOff or HourState.SecondHalfOff);
+        return todayHas || tomorrowHas;
+    }
+
+    private static JsonObject BuildFooter(PowerScheduleSnapshot snapshot, bool showTomorrow = true)
     {
         string sourceText = snapshot.SourceUpdatedText ?? $"дані: {snapshot.FetchedAt:HH:mm}";
         string updated = snapshot.IsFromCache ? $"{sourceText} (кеш)" : sourceText;
-        string tomorrow = snapshot.Tomorrow is { IsPublished: true }
-            ? $"Завтра: {snapshot.Tomorrow.Date:dd.MM}"
-            : "Завтра: очікується";
+
+        var columns = new JsonArray
+        {
+            new JsonObject
+            {
+                ["type"] = "Column",
+                ["width"] = "stretch",
+                ["items"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["type"] = "TextBlock",
+                        ["text"] = updated,
+                        ["size"] = "small",
+                        ["isSubtle"] = true,
+                        ["wrap"] = false
+                    }
+                }
+            }
+        };
+
+        if (showTomorrow)
+        {
+            string tomorrow = snapshot.Tomorrow is { IsPublished: true }
+                ? $"Завтра: {snapshot.Tomorrow.Date:dd.MM}"
+                : "Завтра: очікується";
+
+            columns.Add(new JsonObject
+            {
+                ["type"] = "Column",
+                ["width"] = "auto",
+                ["items"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["type"] = "TextBlock",
+                        ["text"] = tomorrow,
+                        ["size"] = "small",
+                        ["isSubtle"] = true,
+                        ["horizontalAlignment"] = "right",
+                        ["wrap"] = false
+                    }
+                }
+            });
+        }
 
         return new JsonObject
         {
             ["type"] = "ColumnSet",
             ["spacing"] = "small",
-            ["columns"] = new JsonArray
-            {
-                new JsonObject
-                {
-                    ["type"] = "Column",
-                    ["width"] = "stretch",
-                    ["items"] = new JsonArray
-                    {
-                        new JsonObject
-                        {
-                            ["type"] = "TextBlock",
-                            ["text"] = updated,
-                            ["size"] = "small",
-                            ["isSubtle"] = true,
-                            ["wrap"] = false
-                        }
-                    }
-                },
-                new JsonObject
-                {
-                    ["type"] = "Column",
-                    ["width"] = "auto",
-                    ["items"] = new JsonArray
-                    {
-                        new JsonObject
-                        {
-                            ["type"] = "TextBlock",
-                            ["text"] = tomorrow,
-                            ["size"] = "small",
-                            ["isSubtle"] = true,
-                            ["horizontalAlignment"] = "right",
-                            ["wrap"] = false
-                        }
-                    }
-                }
-            }
+            ["columns"] = columns
         };
     }
 
@@ -1377,26 +1558,38 @@ public static class AdaptiveCardBuilder
 
     private static string BuildDailyCountersText(DaySchedule schedule)
     {
-        int on = 0, off = 0, possible = 0;
-        int maxHours = Math.Min(24, schedule.Hours.Length);
+        HourState[] slots = ExpandToHalfHours(schedule);
+        int onHalf = 0, offHalf = 0, possibleHalf = 0;
 
-        for (int i = 0; i < maxHours; i++)
+        for (int i = 0; i < slots.Length; i++)
         {
-            switch (schedule.Hours[i])
+            switch (slots[i])
             {
-                case HourState.On: on++; break;
-                case HourState.Off: off++; break;
-                case HourState.Possible: possible++; break;
+                case HourState.On: onHalf++; break;
+                case HourState.Off: offHalf++; break;
+                case HourState.Possible: possibleHalf++; break;
             }
         }
 
-        if (on == 0 && off == 0 && possible == 0)
+        if (onHalf == 0 && offHalf == 0 && possibleHalf == 0)
             return string.Empty;
 
-        var parts = new List<string> { $"{on}г є", $"{off}г ні" };
-        if (possible > 0) parts.Add($"{possible}г ?");
+        var parts = new List<string>
+        {
+            $"{FormatHalfHours(onHalf)}г є",
+            $"{FormatHalfHours(offHalf)}г ні"
+        };
+
+        if (possibleHalf > 0)
+        {
+            parts.Add($"{FormatHalfHours(possibleHalf)}г ?");
+        }
+
         return string.Join(" · ", parts);
     }
+
+    private static string FormatHalfHours(int halfHourCount) =>
+        (halfHourCount / 2.0).ToString("0.#", CultureInfo.InvariantCulture);
 
     private static JsonObject CreateCardRoot(JsonArray body) => new()
     {

@@ -12,6 +12,7 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
     };
 
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RenderInterval = TimeSpan.FromMinutes(1);
 
     private readonly IPowerDataSource _dataSource;
     private readonly string _appDataDir;
@@ -24,10 +25,13 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
     private readonly ConcurrentDictionary<string, WidgetContext> _widgets = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _activeWidgets = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PowerScheduleSnapshot> _cache = new(StringComparer.Ordinal);
-    private readonly Timer _refreshTimer;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastFetchAttempt = new(StringComparer.Ordinal);
+    private readonly System.Threading.Timer _refreshTimer;
 
     private PersistedAppState _persistedState;
     private bool _disposed;
+
+    public event Action<PowerScheduleSnapshot, DateTimeOffset>? SnapshotUpdated;
 
     public PowerWidgetProvider(IPowerDataSource? dataSource = null)
     {
@@ -45,7 +49,7 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
         LoadCache();
         RecoverExistingWidgets();
 
-        _refreshTimer = new Timer(OnRefreshTimerTick, null, RefreshInterval, RefreshInterval);
+        _refreshTimer = new System.Threading.Timer(OnRefreshTimerTick, null, RenderInterval, RenderInterval);
         Log("PowerWidgetProvider initialized.");
     }
 
@@ -110,13 +114,13 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
                         s.IsSelectingQueue = false;
                         _persistedState.DefaultQueueId = selectedQueue;
                     });
-                    _ = RefreshAndUpdateWidgetAsync(context, forceFetch: true);
                 }
                 else
                 {
                     UpdateWidgetState(widgetId, s => s.IsSelectingQueue = false);
-                    _ = RefreshAndUpdateWidgetAsync(context, forceFetch: false);
                 }
+
+                _ = RefreshAndUpdateWidgetAsync(context, forceFetch: true);
                 break;
 
             default:
@@ -193,12 +197,49 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
             return;
         }
 
+        _ = RefreshAllAsync(forceFetch: false);
+    }
+
+    public async Task RefreshAllAsync(bool forceFetch)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.Now;
+        string primaryQueue = GetDefaultQueueId();
+
+        bool needFetchPrimary = forceFetch ||
+                                !_lastFetchAttempt.TryGetValue(primaryQueue, out DateTimeOffset lastPrimary) ||
+                                now - lastPrimary >= RefreshInterval;
+
+        PowerScheduleSnapshot primarySnap = await GetSnapshotAsync(primaryQueue, needFetchPrimary).ConfigureAwait(false);
+        SnapshotUpdated?.Invoke(primarySnap, DateTimeOffset.Now);
+
         foreach (KeyValuePair<string, WidgetContext> entry in _widgets)
         {
-            if (_activeWidgets.TryGetValue(entry.Key, out bool isActive) && isActive)
+            if (!_activeWidgets.TryGetValue(entry.Key, out bool isActive) || !isActive)
             {
-                _ = RefreshAndUpdateWidgetAsync(entry.Value, forceFetch: true);
+                continue;
             }
+
+            string queueId = GetUserStateCopy(entry.Key).QueueId;
+            bool needFetch = forceFetch ||
+                             !_lastFetchAttempt.TryGetValue(queueId, out DateTimeOffset lastAttempt) ||
+                             now - lastAttempt >= RefreshInterval;
+
+            _ = RefreshAndUpdateWidgetAsync(entry.Value, forceFetch: needFetch);
+        }
+    }
+
+    private string GetDefaultQueueId()
+    {
+        lock (_persistenceLock)
+        {
+            return string.IsNullOrWhiteSpace(_persistedState.DefaultQueueId)
+                ? "1.1"
+                : _persistedState.DefaultQueueId;
         }
     }
 
@@ -208,6 +249,7 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
         {
             WidgetUserState userState = GetUserStateCopy(context.Id);
             PowerScheduleSnapshot snapshot = await GetSnapshotAsync(userState.QueueId, forceFetch).ConfigureAwait(false);
+            SnapshotUpdated?.Invoke(snapshot, DateTimeOffset.Now);
 
             string cardJson = AdaptiveCardBuilder.BuildCardJson(snapshot, userState, context.Size, DateTimeOffset.Now);
 
@@ -234,6 +276,8 @@ public sealed class PowerWidgetProvider : IWidgetProvider, IWidgetProvider2, IWi
         {
             return cached;
         }
+
+        _lastFetchAttempt[queueId] = DateTimeOffset.Now;
 
         try
         {

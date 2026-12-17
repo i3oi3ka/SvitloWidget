@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 using Microsoft.Windows.Widgets.Providers;
 using WinRT;
 
@@ -44,6 +46,36 @@ internal static class Program
         IntPtr factoryUnknown = Marshal.GetIUnknownForObject(factory);
         uint registrationCookie = 0;
 
+        using var shutdownEvent = new ManualResetEventSlim(false);
+        ApplicationContext? trayContext = null;
+        TrayStatusController? trayController = null;
+
+        var trayThread = new Thread(() =>
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            trayController = new TrayStatusController(
+                provider: provider,
+                openWidgetsBoard: OpenWidgetsBoard,
+                requestExit: () =>
+                {
+                    shutdownEvent.Set();
+                    trayContext?.ExitThread();
+                });
+
+            provider.SnapshotUpdated += (snap, ts) => trayController?.UpdateFromSnapshot(snap, ts);
+            _ = provider.RefreshAllAsync(forceFetch: false);
+
+            trayContext = new ApplicationContext();
+            Application.Run(trayContext);
+        })
+        {
+            IsBackground = true,
+            Name = "TrayUiThread"
+        };
+        trayThread.SetApartmentState(ApartmentState.STA);
+
         try
         {
             Guid clsid = ProviderClsid;
@@ -55,19 +87,28 @@ internal static class Program
                 out registrationCookie);
 
             Marshal.ThrowExceptionForHR(hr);
+            trayThread.Start();
 
-            using var shutdownEvent = new ManualResetEventSlim(false);
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => shutdownEvent.Set();
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                shutdownEvent.Set();
+                trayContext?.ExitThread();
+            };
+
             Console.CancelKeyPress += (_, e) =>
             {
                 e.Cancel = true;
                 shutdownEvent.Set();
+                trayContext?.ExitThread();
             };
 
             shutdownEvent.Wait();
         }
         finally
         {
+            trayContext?.ExitThread();
+            trayController?.Dispose();
+
             if (registrationCookie != 0)
             {
                 _ = CoRevokeClassObject(registrationCookie);
@@ -80,6 +121,21 @@ internal static class Program
         }
 
         return 0;
+    }
+
+    private static void OpenWidgetsBoard()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("widgets://")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // Ignore if URI handler is unavailable
+        }
     }
 
     [DllImport("ole32.dll")]
